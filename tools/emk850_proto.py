@@ -356,6 +356,33 @@ def is_have_5a(version: str) -> bool:
     return bool(re.search(r"-(?:KL|MR|MT|KT|K3|TT|TM|T2|M2)-", version or ""))
 
 
+def is_jv(version: str | None) -> bool:
+    parts = (version or "").split("-")
+    return len(parts) > 3 and parts[2] == "JV"
+
+
+def is_jv_autocheck(version: str | None) -> bool:
+    """2024 vendor's JV AutoCheck (before AutoProtect) firmware range."""
+    if not is_jv(version):
+        return False
+    build = version.split("-")[3]
+    return build.isdigit() and len(build) == 8 and "22051701" <= build < "22083001"
+
+
+def parse_jv_voltage_status(frame: dict) -> dict:
+    """JV AutoCheck cmd 0x69 MCU voltage report, separate from waveform ADC.
+
+    Vendor HandleVoltSet reads the first and third signed Int32 fields
+    in centivolts as voltage setpoint and MCU voltage readback.
+    """
+    payload = frame["payload_full"]
+    if frame.get("len", len(payload)) != 60 or len(payload) != 60:
+        raise ValueError("invalid JV voltage status frame")
+    voltage_set, _, reported_voltage = struct.unpack_from("<3i", payload)
+    return {"setpoint_V": voltage_set / 100.0,
+            "reported_voltage_V": reported_voltage / 100.0}
+
+
 def have_ch4(version: str) -> bool:
     """固件分段修正开关（厂商 MainWindow.cs:3398）：版本第 4 段 >= 21052001。"""
     seg = (version or "").split("-")
@@ -462,6 +489,93 @@ def voltage_from_hs(raw: int, cfg: dict, adc_mag: float = 7.8,
     else:
         p, o = cfg.get("pv", 0.0), cfg.get("ov", 0.0)
     return V * (1.0 + p) + o
+
+
+
+def decode_legacy_power(frame: dict, cfg: dict, is_5a: bool = False,
+                        have_ch4: bool = True, adc_mag: float = 7.8) -> dict:
+    """Decode cmd 0x21: 4-byte header and 14 paired voltage/current ADC samples.
+
+    The legacy grade mapping differs from the 0x84 channel mapping. An
+    unsupported or uncalibrated grade, or a saturated current ADC, is missing
+    current data. Voltage remains independently observable.
+    """
+    payload = frame["payload_full"]
+    if frame.get("len", len(payload)) != 60 or len(payload) != 60:
+        raise ValueError("invalid 0x21 payload length")
+    grades = {0: 0, 1: 2, 2: 1}
+    voltages = []
+    currents = []
+    powers = []
+    channels = []
+    invalid_reasons = {}
+    def missing(reason):
+        invalid_reasons[reason] = invalid_reasons.get(reason, 0) + 1
+
+    pairs = parse_samples_14(payload)
+    # On JV an otherwise normal 0x21 frame was observed with a long
+    # zero-filled suffix. There is no per-frame checksum or sample-count
+    # field. Flag a trailing run of at least four zero pairs as suspect
+    # padding, rather than interpreting it as calibrated zero ADC data.
+    zero_tail = 0
+    for pair in reversed(pairs):
+        if pair != (0, 0):
+            break
+        zero_tail += 1
+    data_points = len(pairs) - zero_tail if zero_tail >= 4 else len(pairs)
+    for index, (voltage_word, signed_current) in enumerate(pairs):
+        grade = voltage_word >> 14
+        channels.append(grade)
+        if index >= data_points:
+            missing("suspect_zero_padding")
+            continue
+        # The legacy voltage ADC is 12-bit. Use its documented default
+        # multiplier; the alarm table's avg_1 is not a proven multiplier on JV.
+        voltage = voltage_from_hs(voltage_word & 0xFFF, cfg, adc_mag=adc_mag,
+                                  adc_full=4096.0)
+        if math.isfinite(voltage):
+            voltages.append(voltage)
+
+        channel = grades.get(grade)
+        if channel is None:
+            missing("unsupported_grade")
+            continue
+        om_key, p_key, o_key = _HS_CH[channel]
+        gain = cfg.get("g1", 0.0)
+        om = cfg.get(om_key, 0.0)
+        reference = cfg.get("voltage", 0.0)
+        if (not all(math.isfinite(v) for v in (gain, om, reference,
+                cfg.get("offset", 0.0), cfg.get(p_key, 0.0), cfg.get(o_key, 0.0)))
+                or gain <= 0 or om <= 0 or reference <= 0):
+            missing("uncalibrated_grade")
+            continue
+        raw = signed_current & 0xFFFF if is_5a else signed_current
+        limits = (65535,) if is_5a else (-32768, 32767)
+        if raw in limits:
+            missing("saturated_current")
+            continue
+        current = post_correct(current_from_hs(raw, channel, cfg), cfg, have_ch4)
+        if not math.isfinite(current) or not math.isfinite(voltage):
+            missing("non_finite_sample")
+            continue
+        currents.append(current)
+        powers.append(abs(voltage) * abs(current))
+
+    mean_voltage = sum(voltages) / len(voltages) if voltages else float("nan")
+    mean_current = sum(currents) / len(currents) if currents else float("nan")
+    mean_power = sum(powers) / len(powers) if powers else float("nan")
+    return {
+        "voltage_V": mean_voltage,
+        "current_mA": mean_current,
+        "power_mW": mean_power,
+        "power_uW": mean_power * 1000.0,
+        "samples": len(currents),
+        "total_samples": len(channels),
+        "voltage_samples": len(voltages),
+        "invalid_samples": len(channels) - len(currents),
+        "invalid_reasons": invalid_reasons,
+        "channels": channels,
+    }
 
 
 def decode_high_speed_power(frame: dict, cfg: dict, alarm: dict | None = None,
